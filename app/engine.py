@@ -60,7 +60,31 @@ CREATE TABLE IF NOT EXISTS events(
     kind TEXT NOT NULL,
     message TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta(
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 """
+
+
+def get_version(conn: sqlite3.Connection) -> int:
+    """全库单调递增的状态版本号：每次提交性修改（含重置）都 +1。
+
+    多标签页共用取数时，客户端以此识别并丢弃迟到的旧响应
+    （包括重置前发出、重置后才到达的响应）。
+    """
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = 'state_version'"
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def bump_version(conn: sqlite3.Connection) -> None:
+    """在写事务里调用，使状态版本号 +1（放在事务首句，顺带尽早取写锁）。"""
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('state_version', 1) "
+        "ON CONFLICT(key) DO UPDATE SET value = value + 1"
+    )
 
 
 def connect(db_path: str) -> sqlite3.Connection:
@@ -80,6 +104,7 @@ def init_db(db_path: str) -> None:
                 "INSERT INTO config(id, clock_now, budget) VALUES (1, ?, ?)",
                 (DEFAULT_CLOCK, DEFAULT_BUDGET),
             )
+            bump_version(conn)
             log_event(conn, "init", f"演练初始化：时钟 {DEFAULT_CLOCK}，预算 {DEFAULT_BUDGET} 分钟")
 
 
@@ -170,6 +195,7 @@ def add_report(conn: sqlite3.Connection, minute: int) -> dict:
     if minute > clock_now:
         raise DrillError(f"不能补报未来的停机（当前时钟 {clock_now}）")
     with transaction(conn):
+        bump_version(conn)
         existing_active = conn.execute(
             "SELECT COUNT(*) AS c FROM downtime_reports WHERE minute = ? AND active = 1",
             (minute,),
@@ -193,6 +219,7 @@ def add_report(conn: sqlite3.Connection, minute: int) -> dict:
 
 def withdraw_report(conn: sqlite3.Connection, report_id: int) -> dict:
     with transaction(conn):
+        bump_version(conn)
         row = conn.execute(
             "SELECT id, minute, active FROM downtime_reports WHERE id = ?",
             (report_id,),
@@ -230,6 +257,7 @@ def submit_build(conn: sqlite3.Connection, version: str, prep_minutes: int) -> d
     if not isinstance(prep_minutes, int) or prep_minutes < 0:
         raise DrillError("准备延时必须是不小于 0 的整数分钟")
     with transaction(conn):
+        bump_version(conn)
         dup = conn.execute(
             "SELECT id FROM builds WHERE version = ?", (version,)
         ).fetchone()
@@ -306,6 +334,7 @@ def evaluate_builds(conn: sqlite3.Connection) -> list[dict]:
 
 def advance_clock(conn: sqlite3.Connection, minutes: int) -> dict:
     with transaction(conn):
+        bump_version(conn)
         new_clock = _advance_clock(conn, minutes)
         promoted = evaluate_builds(conn)
     return {"clock_now": new_clock, "promoted": promoted}
@@ -313,6 +342,7 @@ def advance_clock(conn: sqlite3.Connection, minutes: int) -> dict:
 
 def set_budget(conn: sqlite3.Connection, budget: int) -> dict:
     with transaction(conn):
+        bump_version(conn)
         _set_budget(conn, budget)
         promoted = evaluate_builds(conn)
     return {"budget": budget, "promoted": promoted}
@@ -359,6 +389,7 @@ def list_events(conn: sqlite3.Connection, limit: int = 100) -> list[dict]:
 
 def snapshot(conn: sqlite3.Connection) -> dict:
     return {
+        "version": get_version(conn),
         "budget": budget_state(conn),
         "live_version": live_version(conn),
         "reports": list_reports(conn),
@@ -375,6 +406,7 @@ def reset(conn: sqlite3.Connection, budget: int = DEFAULT_BUDGET,
     if not isinstance(clock_now, int) or clock_now < 0:
         raise DrillError("时钟必须是不小于 0 的整数")
     with transaction(conn):
+        bump_version(conn)
         conn.execute("DELETE FROM events")
         conn.execute("DELETE FROM builds")
         conn.execute("DELETE FROM downtime_reports")

@@ -70,6 +70,7 @@
 <header>
   <h1>🛠 停机预算演练 · 发布值班台</h1>
   <span class="muted" id="hdr-clock"></span>
+  <span class="muted" id="poll-role" title="同一浏览器的多个页面共用一套取数：只有“取数页”轮询，其余页面实时共享结果"></span>
   <a href="/gateway/version" target="_blank" rel="noopener">🔗 打开服务入口（实际生效版本）↗</a>
 </header>
 <main>
@@ -143,6 +144,7 @@
   </section>
 </main>
 
+<script src="/static/pollshare.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 
@@ -219,9 +221,20 @@ function escapeHtml(s) {
     ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
-async function refresh() {
-  try { render((await api("/api/state"))); } catch (e) { /* 静默：下次轮询 */ }
-}
+// 多标签页共用取数：同一浏览器内只有一个“取数页”每 3 秒轮询 /api/state，
+// 其余页面通过广播实时共享；取数页关闭或查询挂起时，剩余页面两轮内接管。
+// 所有状态经版本闸门过滤，迟到响应（含重置前的）不会覆盖更新的画面。
+const coordinator = PollShare.createCoordinator({
+  fetchState: (signal) => api("/api/state", {signal}),
+  onState: (state) => render(state),
+  onRole: (leading) => {
+    $("poll-role").textContent = leading ? "🟢 本页取数·其它页共用" : "⚪ 共用取数（本页不轮询）";
+  },
+  bus: PollShare.createBus("drill-poll"),
+  store: PollShare.browserStore(),
+});
+coordinator.start();
+window.addEventListener("pagehide", () => coordinator.stop());
 
 async function postForm(formId, url, payload, label) {
   $(formId).addEventListener("submit", async (ev) => {
@@ -231,7 +244,7 @@ async function postForm(formId, url, payload, label) {
       const n = data.promoted ? data.promoted.length : 0;
       flash((label || "操作成功") + (n ? `，自动续办 ${n} 个构建上线` : ""), true);
       ev.target.reset();
-      render(data.state);
+      coordinator.publishState(data.state);  // 本地渲染并广播给其它页面
     } catch (e) { flash(e.message, false); }
   });
 }
@@ -250,7 +263,7 @@ $("form-reset").addEventListener("submit", async (ev) => {
   try {
     const data = await api("/api/reset", {method: "POST", body: "{}"});
     flash("演练已重置", true);
-    render(data.state);
+    coordinator.publishState(data.state);  // 重置后的状态广播给其它页面
   } catch (e) { flash(e.message, false); }
 });
 
@@ -259,12 +272,9 @@ window.withdraw = async (id) => {
     const data = await api("/api/reports/" + id, {method: "DELETE"});
     const n = data.promoted ? data.promoted.length : 0;
     flash("报告已撤回" + (n ? "，预算恢复并自动续办 " + n + " 个构建" : ""), true);
-    render(data.state);
+    coordinator.publishState(data.state);
   } catch (e) { flash(e.message, false); }
 };
-
-refresh();
-setInterval(refresh, 3000);
 </script>
 </body>
 </html>

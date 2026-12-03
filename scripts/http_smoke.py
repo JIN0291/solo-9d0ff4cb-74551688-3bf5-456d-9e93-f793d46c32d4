@@ -51,7 +51,10 @@ def main():
     s = state()
     clock = s["budget"]["clock_now"]
     budget = s["budget"]["budget"]
-    print(f"  初始时钟={clock} 预算={budget}")
+    check("快照携带整数状态版本号（多页共用取数用）",
+          isinstance(s.get("version"), int), str(s.get("version")))
+    v0 = s["version"]
+    print(f"  初始时钟={clock} 预算={budget} 版本={v0}")
 
     print("== 场景 A：重叠报告与撤回 ==")
     ids = []
@@ -124,6 +127,11 @@ def main():
           str(r.get("promoted")))
     check("网关服务 3.0.0",
           call("GET", GW + "/version")[1]["live_version"] == "order-svc-3.0.0")
+
+    print("== 状态版本号：重置后严格递增（重置前的迟到响应必然更旧） ==")
+    call("POST", WEB + "/api/reset", {})
+    check("重置后版本号递增", state()["version"] > v0,
+          f"v0={v0} now={state()['version']}")
 
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     sys.exit(1 if FAIL else 0)

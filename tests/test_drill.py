@@ -224,6 +224,44 @@ class TestBudgetRecovery(EngineTestBase):
         self.assertEqual(engine.live_version(self.conn), "svc-stable")
 
 
+class TestStateVersion(EngineTestBase):
+    """状态版本号：每次提交性修改（含重置）单调 +1，供多页共用取数去重。"""
+
+    def test_snapshot_has_version_and_mutations_bump_it(self):
+        v0 = engine.snapshot(self.conn)["version"]
+        self.assertIsInstance(v0, int)
+        clock = engine.get_clock(self.conn)
+
+        engine.add_report(self.conn, clock)
+        v1 = engine.snapshot(self.conn)["version"]
+        self.assertEqual(v1, v0 + 1)
+
+        rid = engine.list_reports(self.conn)[0]["id"]
+        engine.withdraw_report(self.conn, rid)
+        self.assertEqual(engine.snapshot(self.conn)["version"], v1 + 1)
+
+        engine.submit_build(self.conn, "svc-v1", prep_minutes=0)
+        v3 = engine.snapshot(self.conn)["version"]
+        self.assertEqual(v3, v1 + 2)
+
+        engine.advance_clock(self.conn, 1)
+        engine.set_budget(self.conn, 5)
+        self.assertEqual(engine.snapshot(self.conn)["version"], v3 + 2)
+
+    def test_reset_bumps_version_so_prereset_responses_are_stale(self):
+        before = engine.snapshot(self.conn)["version"]
+        engine.reset(self.conn)
+        after = engine.snapshot(self.conn)["version"]
+        self.assertGreater(after, before)  # 版本不回头，重置前的迟到响应必然更旧
+
+    def test_readonly_calls_do_not_bump(self):
+        v = engine.snapshot(self.conn)["version"]
+        engine.snapshot(self.conn)
+        engine.budget_state(self.conn)
+        engine.list_events(self.conn)
+        self.assertEqual(engine.snapshot(self.conn)["version"], v)
+
+
 class TestFlaskApi(unittest.TestCase):
     """API 层端到端（含校验与状态返回）。"""
 
@@ -244,6 +282,8 @@ class TestFlaskApi(unittest.TestCase):
         state = self._j(self.client.get("/api/state"))
         self.assertEqual(state["budget"]["budget"], engine.DEFAULT_BUDGET)
         self.assertIsNone(state["live_version"])
+        self.assertIsInstance(state["version"], int)  # 多页共用取数的版本号
+        v0 = state["version"]
 
         # 打满预算
         clock = state["budget"]["clock_now"]
@@ -265,9 +305,16 @@ class TestFlaskApi(unittest.TestCase):
         # 撤回最新分钟的报告 → 续办
         reports = self._j(self.client.get("/api/state"))["reports"]
         rid = next(x["id"] for x in reports if x["minute"] == clock)
-        self._j(self.client.delete(f"/api/reports/{rid}"))
+        r = self._j(self.client.delete(f"/api/reports/{rid}"))
         self.assertEqual(self.gw.get("/version").get_json()["live_version"],
                          "web-9.9.9")
+        # 操作响应携带的状态版本严格大于初始版本
+        self.assertGreater(r["state"]["version"], v0)
+
+    def test_reset_via_http_bumps_version(self):
+        v0 = self._j(self.client.get("/api/state"))["version"]
+        r = self._j(self.client.post("/api/reset", json={}))
+        self.assertGreater(r["state"]["version"], v0)
 
     def test_validation_errors(self):
         self._j(self.client.post("/api/reports", json={"minute": "nope"}), 400)
